@@ -107,15 +107,15 @@ install_github() {
 		fetch "$GITHUB/releases/download/$tag/$file" >"$dir/$file" || fail "can't download $file of $tag from GitHub."
 	done
 	printf '%s\n' "$NARDEBOON_KEY" | base64 -d >"$dir/nardeboon.gpg"
-	if command -v gpgv >/dev/null 2>&1; then
-		gpgv --keyring "$dir/nardeboon.gpg" "$dir/SHA256SUMS.asc" "$dir/SHA256SUMS" >/dev/null 2>&1 ||
-			fail "$tag's SHA256SUMS on GitHub isn't signed by Nardeboon's key: nothing was installed."
-	elif command -v gpg >/dev/null 2>&1; then
-		GNUPGHOME=$dir gpg --batch --quiet --no-default-keyring --keyring "$dir/nardeboon.gpg" \
-			--verify "$dir/SHA256SUMS.asc" "$dir/SHA256SUMS" >/dev/null 2>&1 ||
-			fail "$tag's SHA256SUMS on GitHub isn't signed by Nardeboon's key: nothing was installed."
-	else
-		fail "this needs gpgv or gpg, to check what it downloads from GitHub."
+	if ! signed "$dir"; then
+		# None to check it with: apt's or dnf's own, from the system's mirrors.
+		if [ "$family" = apt ]; then
+			$SUDO apt-get update -qq >/dev/null 2>&1 || true
+			$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gpgv >/dev/null 2>&1 || true
+		elif command -v dnf >/dev/null 2>&1; then
+			$SUDO dnf install -y -q gnupg2 >/dev/null 2>&1 || true
+		fi
+		signed "$dir" || fail "$tag's SHA256SUMS on GitHub isn't signed by Nardeboon's key (or nothing here can check it: install gpgv): nothing was installed."
 	fi
 	case "$family:$(uname -m)" in
 	apt:x86_64 | apt:amd64) pattern='_amd64\.deb' ;;
@@ -139,6 +139,22 @@ install_github() {
 		$SUDO yum install -y -q "$dir/$package"
 	fi
 	rm -rf "$dir"
+}
+
+# signed says whether SHA256SUMS in a directory is as Nardeboon's key signed
+# it, by whichever checker the system has: sqv (apt's own from Debian 13),
+# gpgv, or gpg.
+signed() {
+	if command -v sqv >/dev/null 2>&1; then
+		sqv --keyring "$1/nardeboon.gpg" "$1/SHA256SUMS.asc" "$1/SHA256SUMS" >/dev/null 2>&1
+	elif command -v gpgv >/dev/null 2>&1; then
+		gpgv --keyring "$1/nardeboon.gpg" "$1/SHA256SUMS.asc" "$1/SHA256SUMS" >/dev/null 2>&1
+	elif command -v gpg >/dev/null 2>&1; then
+		GNUPGHOME=$1 gpg --batch --quiet --no-default-keyring --keyring "$1/nardeboon.gpg" \
+			--verify "$1/SHA256SUMS.asc" "$1/SHA256SUMS" >/dev/null 2>&1
+	else
+		return 1
+	fi
 }
 
 install_apt() {
