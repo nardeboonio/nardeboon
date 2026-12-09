@@ -77,16 +77,22 @@ fetch() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL --connect-timeout 20 "$1"
 	elif command -v wget >/dev/null 2>&1; then
-		wget -qO- --timeout 30 "$1"
+		wget -qO- --timeout 30 --tries 3 "$1"
 	else
 		fail "this needs curl or wget."
 	fi
 }
 
-# reachable says whether pkgs answers from here: a network that cuts it by
-# name resets the connection, or never answers.
+# reachable says whether pkgs answers from here, within half a minute: a
+# network that cuts it by name resets the connection, or never answers.
 reachable() {
-	fetch "$PKGS/nardeboon.asc" >/dev/null 2>&1
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsS --connect-timeout 15 --max-time 30 -o /dev/null "$PKGS/nardeboon.asc" 2>/dev/null
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O /dev/null --timeout 15 --tries 1 "$PKGS/nardeboon.asc" 2>/dev/null
+	else
+		fail "this needs curl or wget."
+	fi
 }
 
 # install_github installs the package of Nardeboon's latest release on GitHub
