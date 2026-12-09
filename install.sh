@@ -12,8 +12,9 @@
 # package comes from Nardeboon's latest release on GitHub instead (D-402),
 # checked against the release's SHA256SUMS, which Nardeboon's key, written
 # below, must have signed; the node then updates itself (D-090).
-# NARDEBOON_CHANNEL=beta takes the latest beta there; NARDEBOON_FROM=github
-# goes there at once.
+# NARDEBOON_CHANNEL=beta takes the latest beta, from there too, since apt and
+# dnf have only the stable, and keeps the node on the beta channel;
+# NARDEBOON_FROM=github goes there at once.
 set -eu
 
 PKGS=https://pkgs.nardeboon.io
@@ -57,7 +58,7 @@ main() {
 	if [ -z "$family" ]; then
 		fail "${PRETTY_NAME:-this system} isn't one the installer knows. The packages are at $PKGS and $GITHUB/releases: see https://nardeboon.io/docs/install/linux."
 	fi
-	if [ "${NARDEBOON_FROM:-}" = github ] || ! reachable; then
+	if [ "${NARDEBOON_FROM:-}" = github ] || [ "${NARDEBOON_CHANNEL:-}" = beta ] || ! reachable; then
 		install_github
 	else
 		case "$family" in
@@ -103,10 +104,16 @@ install_github() {
 	say "pkgs.nardeboon.io can't be reached from here: installing from Nardeboon's releases on GitHub..."
 	command -v sha256sum >/dev/null 2>&1 || fail "this needs sha256sum (coreutils)."
 	command -v base64 >/dev/null 2>&1 || fail "this needs base64 (coreutils)."
+	# The newest release for the channel by its version, not by where GitHub
+	# lists it: a stable is vX.Y.Z, a beta vX.Y.Z-beta.N, older than vX.Y.Z.
 	case "${NARDEBOON_CHANNEL:-stable}" in
-	beta) tag=$(fetch "$GITHUB_API/releases?per_page=1" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) ;;
-	*) tag=$(fetch "$GITHUB_API/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) ;;
+	beta) want='^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$' ;;
+	*) want='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
 	esac
+	tag=$(fetch "$GITHUB_API/releases?per_page=30" | tr ',' '\n' |
+		sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | grep -E "$want" |
+		sed 's/^v\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)$/\1 \2 \3 1 0 &/; s/^v\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)-beta\.\([0-9]*\)$/\1 \2 \3 0 \4 &/' |
+		sort -k1,1n -k2,2n -k3,3n -k4,4n -k5,5n | tail -n 1 | cut -d' ' -f6)
 	[ -n "$tag" ] || fail "can't find Nardeboon's latest release on GitHub ($GITHUB/releases)."
 	dir=$(mktemp -d)
 	for file in SHA256SUMS SHA256SUMS.asc; do
@@ -145,6 +152,20 @@ install_github() {
 		$SUDO yum install -y -q "$dir/$package"
 	fi
 	rm -rf "$dir"
+	if [ "${NARDEBOON_CHANNEL:-}" = beta ]; then
+		# On the beta channel, the node updates to each beta, and to a stable
+		# once one is newer. The package has started the service; it answers
+		# within a few seconds.
+		tries=0
+		until $SUDO nardeboon update channel beta >/dev/null 2>&1; do
+			tries=$((tries + 1))
+			if [ "$tries" -ge 10 ]; then
+				say "To keep it on the beta channel once the service runs: sudo nardeboon update channel beta"
+				break
+			fi
+			sleep 1
+		done
+	fi
 }
 
 # signed says whether SHA256SUMS in a directory is as Nardeboon's key signed
