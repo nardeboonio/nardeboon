@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install Nardeboon on Linux (D-101): adds Nardeboon's package repository,
 # signed with Nardeboon's key, and installs the package from it, so updates
-# come with the system's own (apt, dnf).
+# come with the system's own (apt, dnf). On an OpenWrt router it installs the
+# package for the router's processor, which updates itself (D-406).
 #
 #   curl -fsSL https://nardeboon.io/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/nardeboonio/nardeboon/main/install.sh | sh
@@ -32,6 +33,15 @@ fail() {
 main() {
 	if [ "$(uname -s)" != Linux ]; then
 		fail "this installs the Linux client; other systems come later."
+	fi
+	if [ -r /etc/openwrt_release ]; then
+		install_openwrt
+		say ""
+		say "Nardeboon is installed. To join your network:"
+		say ""
+		say "  nardeboon up"
+		say ""
+		return
 	fi
 	case "$(uname -m)" in
 	x86_64 | amd64 | aarch64 | arm64) ;;
@@ -77,6 +87,8 @@ main() {
 fetch() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsSL --connect-timeout 20 "$1"
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 30 -O - "$1" # OpenWrt's wget, which has no --tries
 	elif command -v wget >/dev/null 2>&1; then
 		wget -qO- --timeout 30 --tries 3 "$1"
 	else
@@ -89,6 +101,8 @@ fetch() {
 reachable() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -fsS --connect-timeout 15 --max-time 30 -o /dev/null "$PKGS/nardeboon.asc" 2>/dev/null
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -T 15 -O /dev/null "$PKGS/nardeboon.asc" 2>/dev/null
 	elif command -v wget >/dev/null 2>&1; then
 		wget -q -O /dev/null --timeout 15 --tries 1 "$PKGS/nardeboon.asc" 2>/dev/null
 	else
@@ -97,25 +111,56 @@ reachable() {
 }
 
 # install_github installs the package of Nardeboon's latest release on GitHub
-# (D-402), for where pkgs can't be reached: the release's SHA256SUMS is
-# checked against Nardeboon's key, written here, and the package against
-# SHA256SUMS; nothing is installed unless both hold.
+# (D-402), for where pkgs can't be reached, checked as github_package says.
 install_github() {
 	say "pkgs.nardeboon.io can't be reached from here: installing from Nardeboon's releases on GitHub..."
+	dir=$(mktemp -d)
+	case "$family:$(uname -m)" in
+	apt:x86_64 | apt:amd64) pattern='_amd64\.deb' ;;
+	apt:aarch64 | apt:arm64) pattern='_arm64\.deb' ;;
+	rpm:x86_64 | rpm:amd64) pattern='\.x86_64\.rpm' ;;
+	*) pattern='\.aarch64\.rpm' ;;
+	esac
+	github_package "$pattern"
+	say "Installing nardeboon $tag..."
+	if [ "$family" = apt ]; then
+		$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$dir/$package" >/dev/null
+	elif command -v dnf >/dev/null 2>&1; then
+		$SUDO dnf install -y -q "$dir/$package"
+	else
+		$SUDO yum install -y -q "$dir/$package"
+	fi
+	rm -rf "$dir"
+	if [ "${NARDEBOON_CHANNEL:-}" = beta ]; then
+		keep_beta
+	fi
+}
+
+# github_package downloads into $dir the package of Nardeboon's latest
+# release on GitHub (D-402) whose name ends as a pattern says: the release's
+# SHA256SUMS is checked against Nardeboon's key, written here, and the
+# package against SHA256SUMS; it fails, and nothing is installed, unless both
+# hold. It sets tag, version and package.
+github_package() {
+	if [ "$family" = openwrt ]; then
+		openwrt_tools
+	fi
 	command -v sha256sum >/dev/null 2>&1 || fail "this needs sha256sum (coreutils)."
 	command -v base64 >/dev/null 2>&1 || fail "this needs base64 (coreutils)."
 	# The newest release for the channel by its version, not by where GitHub
 	# lists it: a stable is vX.Y.Z, a beta vX.Y.Z-beta.N, older than vX.Y.Z.
+	# Each is given a key that sorts as text (busybox's sort can't sort by
+	# numbered fields): its numbers six digits wide, a stable after its betas.
 	case "${NARDEBOON_CHANNEL:-stable}" in
 	beta) want='^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$' ;;
 	*) want='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
 	esac
 	tag=$(fetch "$GITHUB_API/releases?per_page=30" | tr ',' '\n' |
 		sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | grep -E "$want" |
-		sed 's/^v\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)$/\1 \2 \3 1 0 &/; s/^v\([0-9]*\)\.\([0-9]*\)\.\([0-9]*\)-beta\.\([0-9]*\)$/\1 \2 \3 0 \4 &/' |
-		sort -k1,1n -k2,2n -k3,3n -k4,4n -k5,5n | tail -n 1 | cut -d' ' -f6)
+		awk -F'[v.-]' '{ printf "%06d%06d%06d%d%06d %s\n", $2, $3, $4, ($5 == "" ? 1 : 0), $6, $0 }' |
+		sort | tail -n 1 | cut -d' ' -f2)
 	[ -n "$tag" ] || fail "can't find Nardeboon's latest release on GitHub ($GITHUB/releases)."
-	dir=$(mktemp -d)
+	version=${tag#v}
 	for file in SHA256SUMS SHA256SUMS.asc; do
 		fetch "$GITHUB/releases/download/$tag/$file" >"$dir/$file" || fail "can't download $file of $tag from GitHub."
 	done
@@ -130,42 +175,114 @@ install_github() {
 		fi
 		signed "$dir" || fail "$tag's SHA256SUMS on GitHub isn't signed by Nardeboon's key (or nothing here can check it: install gpgv): nothing was installed."
 	fi
-	case "$family:$(uname -m)" in
-	apt:x86_64 | apt:amd64) pattern='_amd64\.deb' ;;
-	apt:aarch64 | apt:arm64) pattern='_arm64\.deb' ;;
-	rpm:x86_64 | rpm:amd64) pattern='\.x86_64\.rpm' ;;
-	*) pattern='\.aarch64\.rpm' ;;
-	esac
-	line=$(grep -E "^[0-9a-f]{64}  nardeboon[-_][^ /]*$pattern\$" "$dir/SHA256SUMS" | head -n 1)
+	line=$(grep -E "^[0-9a-f]{64}  nardeboon[-_][^ /]*$1\$" "$dir/SHA256SUMS" | head -n 1)
 	[ -n "$line" ] || fail "$tag on GitHub has no package for this system."
 	package=${line##* }
 	say "Downloading $package..."
 	fetch "$GITHUB/releases/download/$tag/$package" >"$dir/$package" || fail "can't download $package from GitHub."
 	(cd "$dir" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1) ||
 		fail "$package isn't the one Nardeboon signed: nothing was installed."
-	say "Installing nardeboon $tag..."
-	if [ "$family" = apt ]; then
-		$SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$dir/$package" >/dev/null
-	elif command -v dnf >/dev/null 2>&1; then
-		$SUDO dnf install -y -q "$dir/$package"
+}
+
+# keep_beta keeps the node on the beta channel, where it updates to each
+# beta, and to a stable once one is newer. The package has started the
+# service; it answers within a few seconds.
+keep_beta() {
+	tries=0
+	until $SUDO nardeboon update channel beta >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 10 ]; then
+			say "To keep it on the beta channel once the service runs: ${SUDO:+sudo }nardeboon update channel beta"
+			break
+		fi
+		sleep 1
+	done
+}
+
+# install_openwrt installs Nardeboon on an OpenWrt router (D-406): the
+# package for its processor, apk on OpenWrt 25.12 and later, ipk before,
+# from pkgs or, where that can't be reached, from the latest release on
+# GitHub, checked as github_package says. What it depends on (kmod-tun)
+# comes from the router's own repositories. The node then updates itself.
+install_openwrt() {
+	[ "$(id -u)" = 0 ] || fail "run this as root."
+	family=openwrt SUDO=
+	# shellcheck disable=SC1091
+	. /etc/openwrt_release
+	case "${DISTRIB_ARCH:-}" in
+	aarch64_*) cpu=arm64 ;;
+	x86_64) cpu=amd64 ;;
+	arm_cortex-a*) cpu=armv7 ;;
+	mipsel_*) cpu=mipsle ;;
+	mips_*) cpu=mips ;;
+	*) fail "OpenWrt on ${DISTRIB_ARCH:-this processor} isn't supported yet: Nardeboon runs on routers with ARM64, ARMv7, x86-64 or 32-bit MIPS processors." ;;
+	esac
+	format=ipk
+	if command -v apk >/dev/null 2>&1; then
+		format=apk
+	fi
+	say "Updating the router's package lists..."
+	if [ "$format" = apk ]; then
+		apk update -q >/dev/null 2>&1 || true
 	else
-		$SUDO yum install -y -q "$dir/$package"
+		opkg update >/dev/null 2>&1 || true
+	fi
+	dir=$(mktemp -d)
+	if [ "${NARDEBOON_FROM:-}" != github ] && reachable; then
+		version=$(fetch "$PKGS/releases/${NARDEBOON_CHANNEL:-stable}.json" | release_version)
+		[ -n "$version" ] || fail "can't tell which release is the latest on $PKGS."
+		package=nardeboon_${version}_openwrt-$cpu.$format
+		say "Downloading $package..."
+		fetch "$PKGS/releases/$package" >"$dir/$package" || fail "can't download $package from $PKGS."
+	else
+		say "pkgs.nardeboon.io can't be reached from here: installing from Nardeboon's releases on GitHub..."
+		github_package "_openwrt-$cpu\\.$format"
+	fi
+	say "Installing nardeboon $version..."
+	# Not signed with a key the router trusts: it came over HTTPS, or was
+	# checked against Nardeboon's signature.
+	if [ "$format" = apk ]; then
+		apk add -q --allow-untrusted "$dir/$package" >/dev/null || fail "apk couldn't install $package."
+	else
+		opkg install "$dir/$package" >/dev/null || fail "opkg couldn't install $package."
 	fi
 	rm -rf "$dir"
 	if [ "${NARDEBOON_CHANNEL:-}" = beta ]; then
-		# On the beta channel, the node updates to each beta, and to a stable
-		# once one is newer. The package has started the service; it answers
-		# within a few seconds.
-		tries=0
-		until $SUDO nardeboon update channel beta >/dev/null 2>&1; do
-			tries=$((tries + 1))
-			if [ "$tries" -ge 10 ]; then
-				say "To keep it on the beta channel once the service runs: sudo nardeboon update channel beta"
-				break
-			fi
-			sleep 1
-		done
+		keep_beta
 	fi
+}
+
+# openwrt_tools installs from the router's own repositories what checks
+# GitHub's files, where OpenWrt has none: base64, and gpgv.
+openwrt_tools() {
+	missing=
+	command -v base64 >/dev/null 2>&1 || missing="$missing coreutils-base64"
+	command -v sqv >/dev/null 2>&1 || command -v gpgv >/dev/null 2>&1 || command -v gpg >/dev/null 2>&1 ||
+		missing="$missing gpgv"
+	[ -n "$missing" ] || return 0
+	say "Installing what checks the release's signature:$missing..."
+	# shellcheck disable=SC2086 # a package a word
+	if [ "$format" = apk ]; then
+		apk add -q $missing >/dev/null 2>&1 || true
+	else
+		opkg install $missing >/dev/null 2>&1 || true
+	fi
+}
+
+# release_version prints the version of the release a release file on pkgs
+# describes (stable.json, beta.json): its release is in base64, which
+# OpenWrt has no command for, and begins {"version":"…", which this decodes.
+release_version() {
+	sed -n 's/.*"release": *"\([A-Za-z0-9+/]*\).*/\1/p' | cut -c1-64 | awk '
+	BEGIN { b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+	{
+		out = ""; bits = 0; n = 0
+		for (i = 1; i <= length($0); i++) {
+			bits = bits * 64 + index(b64, substr($0, i, 1)) - 1; n += 6
+			if (n >= 8) { n -= 8; c = int(bits / 2 ^ n); bits -= c * 2 ^ n; out = out sprintf("%c", c) }
+		}
+		print out
+	}' | sed -n 's/^{"version":"\([^",]*\)".*/\1/p'
 }
 
 # signed says whether SHA256SUMS in a directory is as Nardeboon's key signed
