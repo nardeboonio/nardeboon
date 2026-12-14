@@ -212,7 +212,13 @@ install_openwrt() {
 	case "${DISTRIB_ARCH:-}" in
 	aarch64_*) cpu=arm64 ;;
 	x86_64) cpu=amd64 ;;
-	arm_cortex-a*) cpu=armv7 ;;
+	# ARMv7 (D-431): the build with the floating-point unit GOARM=7 takes
+	# where OpenWrt's name says its programs use one (arm_cortex-a7_neon-vfpv4,
+	# arm_cortex-a9_vfpv3-d16…); a bare name (arm_cortex-a9, arm_cortex-a7)
+	# is a target whose kernel OpenWrt builds without it, where that build
+	# can't start: the one that does floating point in software.
+	arm_cortex-a*_*) cpu=armv7 ;;
+	arm_cortex-a*) cpu=armv7-softfloat ;;
 	mipsel_*) cpu=mipsle ;;
 	mips_*) cpu=mips ;;
 	*) fail "OpenWrt on ${DISTRIB_ARCH:-this processor} isn't supported yet: Nardeboon runs on routers with ARM64, ARMv7, x86-64 or 32-bit MIPS processors." ;;
