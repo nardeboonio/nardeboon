@@ -1,6 +1,6 @@
 # Nardeboon
 
-Nardeboon puts your computers, servers and phones on one private network, wherever they are, and keeps them reaching each other directly whenever the network allows it.
+[Nardeboon](https://nardeboon.io) is a mesh VPN: it puts your computers, servers and phones on one private network, wherever they are, and keeps them reaching each other directly whenever the network allows it.
 
 This repository holds Nardeboon's releases: the installers for Linux, Windows, macOS and Android, the same as on [nardeboon.io/download](https://nardeboon.io/download), for wherever nardeboon.io can't be reached. Nardeboon's source isn't public.
 
