@@ -68,7 +68,11 @@ main() {
 	if [ -z "$family" ]; then
 		fail "${PRETTY_NAME:-this system} isn't one the installer knows. The packages are at $PKGS and $GITHUB/releases: see https://nardeboon.io/docs/install/linux."
 	fi
-	if [ "${NARDEBOON_FROM:-}" = github ] || [ "${NARDEBOON_CHANNEL:-}" = beta ] || ! reachable; then
+	[ "$family" != apt ] || takes_ours
+	if [ "${NARDEBOON_FROM:-}" = github ] || [ "${NARDEBOON_CHANNEL:-}" = beta ]; then
+		install_github
+	elif ! reachable; then
+		say "pkgs.nardeboon.io can't be reached from here."
 		install_github
 	else
 		case "$family" in
@@ -82,6 +86,23 @@ main() {
 	say ""
 	say "  sudo nardeboon up"
 	say ""
+}
+
+# takes_ours stops where apt wouldn't take Nardeboon's package, before
+# anything is changed: on a 32-bit system whose kernel is a 64-bit one, so
+# that uname names a processor it runs on, as with the 32-bit Raspberry Pi OS
+# up to bullseye. apt says only that it can't find the package there. With the
+# 64-bit architecture let in, as later ones have it, it installs and runs.
+takes_ours() {
+	case "$(uname -m)" in
+	x86_64 | amd64) ours=amd64 ;;
+	*) ours=arm64 ;;
+	esac
+	system=$(dpkg --print-architecture 2>/dev/null) || return 0
+	for arch in $system $(dpkg --print-foreign-architectures 2>/dev/null); do
+		[ "$arch" != "$ours" ] || return 0
+	done
+	fail "this system is a 32-bit one ($system) with a 64-bit kernel, and Nardeboon's packages are 64-bit. Let it take them too, then run this again: ${SUDO:+sudo }dpkg --add-architecture $ours"
 }
 
 fetch() {
@@ -113,7 +134,7 @@ reachable() {
 # install_github installs the package of Nardeboon's latest release on GitHub
 # (D-402), for where pkgs can't be reached, checked as github_package says.
 install_github() {
-	say "pkgs.nardeboon.io can't be reached from here: installing from Nardeboon's releases on GitHub..."
+	say "Installing from Nardeboon's releases on GitHub..."
 	dir=$(mktemp -d)
 	case "$family:$(uname -m)" in
 	apt:x86_64 | apt:amd64) pattern='_amd64\.deb' ;;
@@ -145,20 +166,18 @@ github_package() {
 	if [ "$family" = openwrt ]; then
 		openwrt_tools
 	fi
+	command -v curl >/dev/null 2>&1 || command -v uclient-fetch >/dev/null 2>&1 ||
+		command -v wget >/dev/null 2>&1 || fail "this needs curl or wget."
 	command -v sha256sum >/dev/null 2>&1 || fail "this needs sha256sum (coreutils)."
 	command -v base64 >/dev/null 2>&1 || fail "this needs base64 (coreutils)."
 	# The newest release for the channel by its version, not by where GitHub
 	# lists it: a stable is vX.Y.Z, a beta vX.Y.Z-beta.N, older than vX.Y.Z.
-	# Each is given a key that sorts as text (busybox's sort can't sort by
-	# numbered fields): its numbers six digits wide, a stable after its betas.
 	case "${NARDEBOON_CHANNEL:-stable}" in
 	beta) want='^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$' ;;
 	*) want='^v[0-9]+\.[0-9]+\.[0-9]+$' ;;
 	esac
-	tag=$(fetch "$GITHUB_API/releases?per_page=30" | tr ',' '\n' |
-		sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | grep -E "$want" |
-		awk -F'[v.-]' '{ printf "%06d%06d%06d%d%06d %s\n", $2, $3, $4, ($5 == "" ? 1 : 0), $6, $0 }' |
-		sort | tail -n 1 | cut -d' ' -f2)
+	tag=$(api_tags | newest)
+	[ -n "$tag" ] || tag=$(page_tags | newest)
 	[ -n "$tag" ] || fail "can't find Nardeboon's latest release on GitHub ($GITHUB/releases)."
 	version=${tag#v}
 	for file in SHA256SUMS SHA256SUMS.asc; do
@@ -182,6 +201,31 @@ github_package() {
 	fetch "$GITHUB/releases/download/$tag/$package" >"$dir/$package" || fail "can't download $package from GitHub."
 	(cd "$dir" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1) ||
 		fail "$package isn't the one Nardeboon signed: nothing was installed."
+}
+
+# newest prints the newest of the releases it's given that $want lets through.
+# Each is given a key that sorts as text (busybox's sort can't sort by
+# numbered fields): its numbers six digits wide, a stable after its betas.
+newest() {
+	grep -E "$want" |
+		awk -F'[v.-]' '{ printf "%06d%06d%06d%d%06d %s\n", $2, $3, $4, ($5 == "" ? 1 : 0), $6, $0 }' |
+		sort | tail -n 1 | cut -d' ' -f2
+}
+
+# api_tags lists Nardeboon's releases as GitHub's API has them. It answers an
+# address 60 times an hour, and all behind a carrier's NAT share theirs.
+api_tags() {
+	fetch "$GITHUB_API/releases?per_page=30" 2>/dev/null | tr ',' '\n' |
+		sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p'
+}
+
+# page_tags lists them as GitHub's own pages have them, which aren't counted
+# like that: the feed of the last ten, and the page of the latest stable.
+page_tags() {
+	{
+		fetch "$GITHUB/releases.atom" || true
+		fetch "$GITHUB/releases/latest" || true
+	} 2>/dev/null | tr '"' '\n' | sed -n 's|.*/nardeboonio/nardeboon/releases/tag/\(v[0-9][0-9a-z.-]*\)$|\1|p'
 }
 
 # keep_beta keeps the node on the beta channel, where it updates to each
@@ -241,7 +285,8 @@ install_openwrt() {
 		say "Downloading $package..."
 		fetch "$PKGS/releases/$package" >"$dir/$package" || fail "can't download $package from $PKGS."
 	else
-		say "pkgs.nardeboon.io can't be reached from here: installing from Nardeboon's releases on GitHub..."
+		[ "${NARDEBOON_FROM:-}" = github ] || say "pkgs.nardeboon.io can't be reached from here."
+		say "Installing from Nardeboon's releases on GitHub..."
 		github_package "_openwrt-$cpu\\.$format"
 	fi
 	say "Installing nardeboon $version..."
